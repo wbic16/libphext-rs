@@ -264,4 +264,96 @@ fn par_truncations_and_mutations_match_sequential() {
     assert_eq!(as_plain(&got), want, "trial {}", trial);
   }
 }
+
+#[test]
+fn par_chain_framed_bytes_match_sequential() {
+  // Chain framing (0x02 joins universes, 0x03 closes the chain) is the
+  // layer above explode — Lumora's Friday.chain.phext is exactly this
+  // shape (239 universes). To libphext the chain bytes inside one
+  // universe are ordinary content, and after an SQ-style split each
+  // universe is an ordinary phext. The differential must hold both ways.
+  let mut u1: Vec<u8> = Vec::new();
+  u1.extend_from_slice(b"seed scroll");
+  u1.push(SCROLL_BREAK_U8);
+  u1.extend_from_slice(b"phext-binary:1:base64\naGVsbG8=");
+  u1.push(LIBRARY_BREAK_U8);
+  u1.extend_from_slice(b"second library");
+  let mut u2: Vec<u8> = Vec::new();
+  u2.extend_from_slice(b"hop two");
+  u2.push(SECTION_BREAK_U8);
+  u2.extend_from_slice(b"hop two tail");
+  let mut u3: Vec<u8> = Vec::new();
+  u3.extend_from_slice(b"map scroll");
+  let universes: Vec<&[u8]> = vec![&u1, &u2, &u3];
+  let mut chain: Vec<u8> = Vec::new();
+  for (i, u) in universes.iter().enumerate() {
+    if i > 0 { chain.push(0x02); }
+    chain.extend_from_slice(u);
+  }
+  chain.push(0x03);
+  // whole chain bytes: 0x02 / 0x03 are content to the loaders
+  let text = std::str::from_utf8(&chain).unwrap();
+  let want = explode(text);
+  for (workers, threshold) in [(1usize, 1usize), (4, 64), (8, 4096), (0, DEFAULT_LEAF_THRESHOLD)] {
+    let (got, faults) = explode_par(&chain, &LoadOptions { workers, leaf_threshold: threshold });
+    assert!(faults.is_empty(), "chain whole faults {:?}", faults);
+    assert_eq!(as_plain(&got), want, "chain whole workers {} threshold {}", workers, threshold);
+  }
+  // per universe, after the SQ-style split on 0x02 (0x03 stripped)
+  for (i, u) in universes.iter().enumerate() {
+    let utext = std::str::from_utf8(u).unwrap();
+    let uwant = explode(utext);
+    for (workers, threshold) in [(1usize, 1usize), (4, 64), (2, DEFAULT_LEAF_THRESHOLD)] {
+      let (got, faults) = explode_par(u, &LoadOptions { workers, leaf_threshold: threshold });
+      assert!(faults.is_empty(), "universe {} faults {:?}", i, faults);
+      assert_eq!(as_plain(&got), uwant, "universe {} workers {} threshold {}", i, workers, threshold);
+    }
+    let (bytes_map, faults) = explode_bytes(u);
+    assert!(faults.is_empty());
+    assert_eq!(bytes_map, uwant, "universe {} explode_bytes", i);
+  }
+}
+
+#[test]
+fn par_multiple_faults_all_named_siblings_byte_identical() {
+  // Two corrupted segments in one input: both faults are named, in
+  // byte order, and every surviving scroll is byte-identical to the
+  // clean parse — a fault poisons only its own segment.
+  let build = |bad2: u8, bad4: u8| -> Vec<u8> {
+    let mut d: Vec<u8> = Vec::new();
+    d.extend_from_slice(b"lib-one");
+    d.push(LIBRARY_BREAK_U8);
+    d.extend_from_slice(b"bad-");
+    d.push(bad2);
+    d.push(LIBRARY_BREAK_U8);
+    d.extend_from_slice(b"lib-three");
+    d.push(LIBRARY_BREAK_U8);
+    d.extend_from_slice(b"bad-");
+    d.push(bad4);
+    d
+  };
+  let clean = build(b'x', b'y');
+  let clean_text = std::str::from_utf8(&clean).unwrap();
+  let clean_map = explode(clean_text);
+  let data = build(0xFF, 0xFE);
+  let (map, faults) = explode_par(&data, &LoadOptions { workers: 4, leaf_threshold: 1 });
+  assert_eq!(faults.len(), 2, "faults: {:?}", faults);
+  assert_eq!(faults[0].frame, to_coordinate("2.1.1/1.1.1/1.1.1"));
+  assert_eq!(faults[1].frame, to_coordinate("4.1.1/1.1.1/1.1.1"));
+  assert!(faults[0].byte_range.start < faults[1].byte_range.start, "faults in byte order");
+  for fault in &faults {
+    match &fault.kind {
+      FaultKind::InvalidUtf8 { valid_up_to } => {
+        assert!(data[*valid_up_to] == 0xFF || data[*valid_up_to] == 0xFE);
+      }
+    }
+  }
+  // survivors: exactly libraries 1 and 3, byte-identical to the clean parse
+  assert_eq!(map.len(), 2);
+  for (coord, text) in &map {
+    assert_eq!(clean_map.get(coord), Some(text), "survivor at {:?} diverged", coord);
+  }
+  assert_eq!(map.get(&to_coordinate("1.1.1/1.1.1/1.1.1")).map(|s| s.as_str()), Some("lib-one"));
+  assert_eq!(map.get(&to_coordinate("3.1.1/1.1.1/1.1.1")).map(|s| s.as_str()), Some("lib-three"));
+}
 }
