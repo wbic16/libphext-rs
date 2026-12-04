@@ -41,6 +41,7 @@ mod test_chain;
 mod test_address;
 mod test_v062;
 mod test_spans;
+mod test_par;
 mod test_epoch;
 mod test_ee;
 mod regressions;

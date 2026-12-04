@@ -858,7 +858,7 @@ pub fn next_scroll(input: &str, start: Coordinate) -> (PositionedScroll, Coordin
 ///
 /// true for the nine delimiters that move to a new scroll (line breaks stay inside a scroll)
 /// ----------------------------------------------------------------------------------------------------------
-fn is_dimension_break(byte: u8) -> bool {
+pub fn is_dimension_break(byte: u8) -> bool {
   byte == SCROLL_BREAK_U8 ||
          byte == SECTION_BREAK_U8 ||
          byte == CHAPTER_BREAK_U8 ||
@@ -940,20 +940,11 @@ pub fn phokenize(input: &str) -> Vec<PositionedScroll> {
 /// Explodes an input phext into a hierarchical hashap, suitable for fast access and updates
 /// ----------------------------------------------------------------------------------------------------------
 pub fn explode(input: &str) -> HashMap<Coordinate, String> {
-  let parts = phokenize(input);
   let mut hash = HashMap::new();
-  for row in parts {
-    // A scroll exists iff it holds at least one byte — that is the phext
-    // definition. Delimiter runs between distant scrolls tokenize as empty
-    // positioned slots; they are addressing, not content, and never
-    // materialize here. (phokenize still reports them: it is the
-    // tokenizer. Existence semantics live in explode.)
-    if !row.scroll.is_empty() {
-      hash.insert(row.coord, row.scroll);
-    }
-  }
+  explode_into(&mut hash, input);
   hash
 }
+
 
 /// ----------------------------------------------------------------------------------------------------------
 /// @struct ScrollSpan
@@ -2462,4 +2453,699 @@ pub fn verify_commit(input: &str, entries: &[Coordinate], commit: Coordinate) ->
     material.push('\n');
   }
   check == Some(checksum(&material).as_str())
+}
+
+/// ----------------------------------------------------------------------------------------------------------
+/// Parallel loading (0.6.7) — `explode_par`, `explode_bytes`, `explode_into`, `FastMap`.
+///
+/// Will's algorithm (2026-12-03): a simple top-level scanner collects libraries and
+/// dispatches them for processing; the same again for shelves, and so on down the
+/// ranks; once a segment is small enough, parse what remains. Chunks are parsed with
+/// provisional coordinates, then fused into absolute coordinates — re-patching is
+/// odometer fusion, never offset addition (a break resets every faster dimension).
+/// The ground it stands on is segment independence: a segment's addresses depend
+/// only on its own ordinal among its parent's breaks and its own interior — library 1
+/// has zero consequences for library 2's addresses, and so on at every rank.
+///
+/// Threading policy (Will, 2026-12-03): ONE host-matched pool serves both
+/// parallelism axes (hierarchical segments here; chain members one layer up in the
+/// host). The pool is sized to the host's core count by default, and the number of
+/// tasks in flight is hard-capped at `MAX_POOL_FACTOR` × cores — dispatch is a
+/// worker-pull cursor over a largest-first work list, so in-flight work can never
+/// exceed the worker count, and the worker count can never exceed the cap.
+///
+/// Std-only: no new dependencies. The hasher below is hand-rolled FxHash
+/// (~20 lines, the rustc-hash algorithm), used only by the new APIs — `explode`'s
+/// return type and hasher are untouched.
+/// ----------------------------------------------------------------------------------------------------------
+
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// ----------------------------------------------------------------------------------------------------------
+/// @struct FxHasher
+///
+/// Hand-rolled FxHash hasher for coordinates in the new loader APIs. Coordinates
+/// are counted structure from a hosted file, not attacker-chosen keys, so the
+/// fast non-cryptographic hash is the right trade here.
+/// ----------------------------------------------------------------------------------------------------------
+#[derive(Default)]
+pub struct FxHasher {
+  hash: u64
+}
+
+const FX_SEED: u64 = 0x517cc1b727220a95;
+
+impl FxHasher {
+  fn add_word(&mut self, word: u64) {
+    self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+  }
+}
+
+impl Hasher for FxHasher {
+  fn write(&mut self, bytes: &[u8]) {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+      self.add_word(u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    let rem = chunks.remainder();
+    if rem.len() >= 4 {
+      self.add_word(u32::from_le_bytes(rem[..4].try_into().unwrap()) as u64);
+    }
+    if rem.len() % 4 >= 2 {
+      let off = rem.len() - (rem.len() % 4);
+      self.add_word(u16::from_le_bytes(rem[off..off + 2].try_into().unwrap()) as u64);
+    }
+    if rem.len() % 2 == 1 {
+      self.add_word(rem[rem.len() - 1] as u64);
+    }
+  }
+  fn write_u8(&mut self, n: u8) { self.add_word(n as u64); }
+  fn write_u16(&mut self, n: u16) { self.add_word(n as u64); }
+  fn write_u32(&mut self, n: u32) { self.add_word(n as u64); }
+  fn write_u64(&mut self, n: u64) { self.add_word(n); }
+  fn write_usize(&mut self, n: usize) { self.add_word(n as u64); }
+  fn finish(&self) -> u64 { self.hash }
+}
+
+/// The BuildHasher for `FastMap`.
+pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
+
+/// A HashMap with the hand-rolled FxHash hasher. Used by the new loader APIs
+/// (`explode_par`, `explode_bytes`); classic `explode` keeps the std default
+/// hasher and its existing return type.
+pub type FastMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+/// ----------------------------------------------------------------------------------------------------------
+/// @fn explode_into
+///
+/// Explodes `input` into a caller-owned map (fusion lands in the caller's map;
+/// with a scroll-count hint the caller can `reserve` once and fuse with a single
+/// extend per segment). Rebuilt on `spans`: no per-scroll phokenize intermediate.
+/// ----------------------------------------------------------------------------------------------------------
+pub fn explode_into(map: &mut HashMap<Coordinate, String>, input: &str) {
+  for span in spans(input) {
+    map.insert(span.coord, input[span.range.clone()].to_string());
+  }
+}
+
+/// ----------------------------------------------------------------------------------------------------------
+/// @struct SegmentFault / @enum FaultKind
+///
+/// One segment's load failure, named by its frame. A faulted segment is excluded
+/// from the returned map; its siblings host normally (fault isolation of
+/// addressing: a failing segment cannot shift any other segment's addresses).
+/// ----------------------------------------------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FaultKind {
+  /// The segment's bytes are not valid UTF-8. `valid_up_to` is the absolute
+  /// byte offset in the input where validity ends.
+  InvalidUtf8 { valid_up_to: usize }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentFault {
+  /// Absolute coordinate of the segment's first byte position.
+  pub frame: Coordinate,
+  /// The segment's byte range in the input.
+  pub byte_range: std::ops::Range<usize>,
+  pub kind: FaultKind
+}
+
+/// ----------------------------------------------------------------------------------------------------------
+/// @struct LoadOptions / @struct LoadReport
+///
+/// Loader policy. `workers == 0` means host default (core count). The effective
+/// worker count is always clamped to `MAX_POOL_FACTOR` × cores.
+/// ----------------------------------------------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct LoadOptions {
+  pub workers: usize,
+  pub leaf_threshold: usize
+}
+
+/// Default leaf threshold: segments at or below this size are parsed whole
+/// ("once the content is small enough, you can just parse what remains").
+pub const DEFAULT_LEAF_THRESHOLD: usize = 256 * 1024;
+
+/// Threading policy cap (Will, 2026-12-03): never dispatch more than
+/// 2× core count tasks in flight at once.
+pub const MAX_POOL_FACTOR: usize = 2;
+
+impl Default for LoadOptions {
+  fn default() -> LoadOptions {
+    LoadOptions { workers: 0, leaf_threshold: DEFAULT_LEAF_THRESHOLD }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadReport {
+  /// Worker threads actually used (after the cap).
+  pub workers_used: usize,
+  /// Maximum leaf parses observed in flight at once (never exceeds the cap).
+  pub max_in_flight: usize,
+  /// Leaf segments the input was expanded into.
+  pub segments: usize,
+  /// Scrolls materialized into the returned map.
+  pub scrolls: usize
+}
+
+fn host_cores() -> usize {
+  std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+fn effective_workers(requested: usize) -> usize {
+  let cores = host_cores();
+  let cap = cores.saturating_mul(MAX_POOL_FACTOR).max(1);
+  let want = if requested == 0 { cores } else { requested };
+  want.min(cap).max(1)
+}
+
+// ---------------------------------------------------------------------------
+// Loader internals. Coordinates are handled as [usize; 9] arrays,
+// slowest -> fastest: [library, shelf, series, collection, volume, book,
+// chapter, section, scroll].
+// ---------------------------------------------------------------------------
+type Arr = [usize; 9];
+const ONES_ARR: Arr = [1; 9];
+
+fn coord_to_arr(coord: Coordinate) -> Arr {
+  [coord.z.library, coord.z.shelf, coord.z.series,
+   coord.y.collection, coord.y.volume, coord.y.book,
+   coord.x.chapter, coord.x.section, coord.x.scroll]
+}
+
+fn arr_to_coord(arr: Arr) -> Coordinate {
+  Coordinate {
+    z: ZCoordinate { library: arr[0], shelf: arr[1], series: arr[2] },
+    y: YCoordinate { collection: arr[3], volume: arr[4], book: arr[5] },
+    x: XCoordinate { chapter: arr[6], section: arr[7], scroll: arr[8] }
+  }
+}
+
+/// Dimension index (0 = slowest = library, 8 = fastest = scroll) for a
+/// dimension-break byte, or None for a content byte. Chain bytes (0x02/0x03)
+/// are stream framing, handled above this layer.
+fn dim_of_byte(byte: u8) -> Option<usize> {
+  match byte {
+    LIBRARY_BREAK_U8 => Some(0),
+    SHELF_BREAK_U8 => Some(1),
+    SERIES_BREAK_U8 => Some(2),
+    COLLECTION_BREAK_U8 => Some(3),
+    VOLUME_BREAK_U8 => Some(4),
+    BOOK_BREAK_U8 => Some(5),
+    CHAPTER_BREAK_U8 => Some(6),
+    SECTION_BREAK_U8 => Some(7),
+    SCROLL_BREAK_U8 => Some(8),
+    _ => None
+  }
+}
+
+/// The odometer step on an array coordinate: increment dimension `dim`,
+/// reset every faster dimension to 1.
+fn apply_dim_arr(coord: &mut Arr, dim: usize) {
+  coord[dim] += 1;
+  for f in (dim + 1)..9 {
+    coord[f] = 1;
+  }
+}
+
+/// Odometer fusion: re-patch a provisional coordinate (parsed from all-ones
+/// inside a segment) against the segment's absolute base. NOT componentwise
+/// addition: let m* be the slowest dimension whose local component is > 1 —
+/// dimensions slower than m* inherit the base, dimension m* is offset from
+/// the base, dimensions faster than m* take the local components as-is.
+/// Equivalent to replaying the segment's break sequence from the base.
+fn fuse_arr(base: Arr, local: Arr) -> Arr {
+  let mut mstar: Option<usize> = None;
+  for i in 0..9 {
+    if local[i] > 1 {
+      mstar = Some(i);
+      break;
+    }
+  }
+  match mstar {
+    None => base,
+    Some(m) => {
+      let mut out = base;
+      out[m] = base[m] + local[m] - 1;
+      for f in (m + 1)..9 {
+        out[f] = local[f];
+      }
+      out
+    }
+  }
+}
+
+/// The phokenize walk over bytes: (provisional coordinate, text range) per
+/// positioned scroll, including empty positioned slots. Mirrors `phokenize`
+/// exactly; ranges are byte ranges into `bytes`.
+fn tokenize_ranges(bytes: &[u8]) -> Vec<(Arr, std::ops::Range<usize>)> {
+  let mut result: Vec<(Arr, std::ops::Range<usize>)> = Vec::new();
+  let max = bytes.len();
+  let mut coord = ONES_ARR;
+  let mut pi: usize = 0;
+  loop {
+    let mut begin = coord;
+    let mut text_start: Option<usize> = None;
+    let mut text_end = max;
+    while pi < max {
+      let byte = bytes[pi];
+      if let Some(dim) = dim_of_byte(byte) {
+        apply_dim_arr(&mut coord, dim);
+        if text_start.is_some() {
+          text_end = pi;
+          pi += 1;
+          break;
+        }
+      } else if text_start.is_none() {
+        text_start = Some(pi);
+        begin = coord;
+      }
+      pi += 1;
+    }
+    let range = match text_start {
+      Some(first) => first..text_end,
+      None => text_end..text_end
+    };
+    result.push((begin, range));
+    if pi >= max {
+      break;
+    }
+  }
+  result
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeafSeg {
+  start: usize,
+  end: usize,
+  rank: usize,
+  frame: Arr
+}
+
+/// Expand the buffer into leaf segments under the recursive hierarchical
+/// scanner: one collection pass records every break position by rank; a
+/// max-heap (split-largest-first) subdivides from those lists — no byte is
+/// ever rescanned. A child's frame is free: its ordinal among the parent's
+/// breaks at that rank, faster components reset to 1.
+fn expand_leaves(bytes: &[u8], threshold: usize) -> Vec<LeafSeg> {
+  use std::collections::BinaryHeap;
+  let mut by_rank: [Vec<usize>; 9] = Default::default();
+  for (i, &b) in bytes.iter().enumerate() {
+    if let Some(d) = dim_of_byte(b) {
+      by_rank[d].push(i);
+    }
+  }
+  #[derive(Eq, PartialEq)]
+  struct HeapItem {
+    size: usize,
+    start: usize,
+    seg: LeafSeg
+  }
+  impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+      Some(self.cmp(other))
+    }
+  }
+  impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+      self.size.cmp(&other.size).then(other.start.cmp(&self.start))
+    }
+  }
+  let breaks_in = |rank: usize, start: usize, end: usize| -> &[usize] {
+    let v = &by_rank[rank];
+    let lo = v.partition_point(|&p| p < start);
+    let hi = v.partition_point(|&p| p < end);
+    &v[lo..hi]
+  };
+  let mut leaves: Vec<LeafSeg> = Vec::new();
+  let mut heap = BinaryHeap::new();
+  heap.push(HeapItem {
+    size: bytes.len(),
+    start: 0,
+    seg: LeafSeg { start: 0, end: bytes.len(), rank: 0, frame: ONES_ARR }
+  });
+  while let Some(item) = heap.pop() {
+    let seg = item.seg;
+    let size = seg.end - seg.start;
+    let r = seg.rank;
+    if size <= threshold || r > 8 {
+      leaves.push(LeafSeg { rank: 9, ..seg });
+      continue;
+    }
+    let breaks = breaks_in(r, seg.start, seg.end);
+    if breaks.is_empty() {
+      heap.push(HeapItem {
+        size,
+        start: seg.start,
+        seg: LeafSeg { rank: r + 1, ..seg }
+      });
+      continue;
+    }
+    if r == 8 {
+      // Lowest rank: group consecutive scroll ranges into leaves of at
+      // least the threshold. A group's frame is free the same way.
+      let mut group_start = seg.start;
+      let mut scrolls_before: usize = 0;
+      let mut group_scrolls: usize = 0;
+      for &p in breaks {
+        if p + 1 - group_start >= threshold && p + 1 < seg.end {
+          let mut frame = seg.frame;
+          frame[8] += scrolls_before;
+          leaves.push(LeafSeg { start: group_start, end: p + 1, rank: 9, frame });
+          group_start = p + 1;
+          scrolls_before += group_scrolls + 1;
+          group_scrolls = 0;
+        } else {
+          group_scrolls += 1;
+        }
+      }
+      let mut frame = seg.frame;
+      frame[8] += scrolls_before;
+      leaves.push(LeafSeg { start: group_start, end: seg.end, rank: 9, frame });
+      continue;
+    }
+    // Split into child segments at this rank's breaks. Child 0 keeps the
+    // parent frame; child i starts just after the i-th break of this rank.
+    let mut child_start = seg.start;
+    let mut idx: usize = 0;
+    for &p in breaks {
+      let mut frame = seg.frame;
+      if idx >= 1 {
+        frame[r] += idx;
+        for f in (r + 1)..9 {
+          frame[f] = 1;
+        }
+      }
+      let child = LeafSeg { start: child_start, end: p + 1, rank: r + 1, frame };
+      heap.push(HeapItem { size: p + 1 - child_start, start: child_start, seg: child });
+      child_start = p + 1;
+      idx += 1;
+    }
+    if child_start < seg.end {
+      let mut frame = seg.frame;
+      if idx >= 1 {
+        frame[r] += idx;
+        for f in (r + 1)..9 {
+          frame[f] = 1;
+        }
+      }
+      let child = LeafSeg { start: child_start, end: seg.end, rank: r + 1, frame };
+      heap.push(HeapItem { size: seg.end - child_start, start: child_start, seg: child });
+    }
+  }
+  leaves.sort_by_key(|leaf| leaf.start);
+  leaves
+}
+
+/// Parse one leaf segment: validate its UTF-8, tokenize provisionally,
+/// fuse every coordinate against the leaf's frame.
+fn parse_leaf(bytes: &[u8], leaf: &LeafSeg) -> Result<FastMap<Coordinate, String>, SegmentFault> {
+  let index = parse_leaf_index(bytes, leaf)?;
+  let mut map = FastMap::default();
+  map.reserve(index.len());
+  for (coord, range) in index {
+    // the segment validated as UTF-8 in parse_leaf_index and every range
+    // boundary is a char boundary (break bytes are ASCII), so this never fails
+    let text = std::str::from_utf8(&bytes[range]).unwrap().to_string();
+    map.insert(coord, text);
+  }
+  Ok(map)
+}
+
+/// Parse one leaf segment into the indirect form: coordinate -> byte range
+/// in the WHOLE input. No scroll bytes are copied — this is the two-level
+/// map, level 1 (Will, 2026-12-03: keep scrolls in an indirect two-level
+/// map so they only move into RAM once).
+fn parse_leaf_index(
+  bytes: &[u8],
+  leaf: &LeafSeg
+) -> Result<FastMap<Coordinate, std::ops::Range<usize>>, SegmentFault> {
+  let slice = &bytes[leaf.start..leaf.end];
+  if let Err(e) = std::str::from_utf8(slice) {
+    return Err(SegmentFault {
+      frame: arr_to_coord(leaf.frame),
+      byte_range: leaf.start..leaf.end,
+      kind: FaultKind::InvalidUtf8 { valid_up_to: leaf.start + e.valid_up_to() }
+    });
+  }
+  let mut map = FastMap::default();
+  for (local, range) in tokenize_ranges(slice) {
+    if !range.is_empty() {
+      let abs = arr_to_coord(fuse_arr(leaf.frame, local));
+      map.insert(abs, (leaf.start + range.start)..(leaf.start + range.end));
+    }
+  }
+  Ok(map)
+}
+
+/// ----------------------------------------------------------------------------------------------------------
+/// @fn explode_par
+///
+/// The parallel loader: hierarchical scan, per-segment parse across one
+/// host-matched pool (cap: `MAX_POOL_FACTOR` × cores in flight), odometer
+/// fusion, merge in segment order into a pre-sized map. On every input where
+/// the sequential loader is defined (valid UTF-8), the returned map is
+/// identical to `explode`'s; where a segment's bytes are invalid UTF-8, that
+/// segment is excluded and named in the returned faults — its siblings stand.
+/// ----------------------------------------------------------------------------------------------------------
+pub fn explode_par(bytes: &[u8], opts: &LoadOptions) -> (FastMap<Coordinate, String>, Vec<SegmentFault>) {
+  let (map, faults, _report) = explode_par_with_report(bytes, opts);
+  (map, faults)
+}
+
+/// `explode_par` with the run's `LoadReport` (pool size actually used,
+/// maximum tasks observed in flight, segment and scroll counts).
+pub fn explode_par_with_report(
+  bytes: &[u8],
+  opts: &LoadOptions
+) -> (FastMap<Coordinate, String>, Vec<SegmentFault>, LoadReport) {
+  let (index, faults, report) = explode_par_index_with_report(bytes, opts);
+  let mut map = FastMap::default();
+  map.reserve(index.len());
+  for (coord, range) in index {
+    let text = std::str::from_utf8(&bytes[range]).unwrap().to_string();
+    map.insert(coord, text);
+  }
+  (map, faults, report)
+}
+
+/// ----------------------------------------------------------------------------------------------------------
+/// @fn explode_par_index
+///
+/// The two-level indirect form of the parallel loader (Will, 2026-12-03):
+/// level 1 maps coordinate -> byte range into the resident buffer the
+/// caller holds; level 2 is the buffer itself. Scroll bytes are never
+/// copied at load — the input moves into RAM exactly once (the read the
+/// caller already made), the index holds only ranges, and a select
+/// materializes just the requested scroll on the way out. Same segments,
+/// same pool, same faults as `explode_par`; slicing the input with every
+/// returned range reproduces the `explode` map exactly (the String-map
+/// form remains the differential oracle, not the hosted form).
+/// ----------------------------------------------------------------------------------------------------------
+pub fn explode_par_index(
+  bytes: &[u8],
+  opts: &LoadOptions
+) -> (FastMap<Coordinate, std::ops::Range<usize>>, Vec<SegmentFault>) {
+  let (index, faults, _report) = explode_par_index_with_report(bytes, opts);
+  (index, faults)
+}
+
+/// `explode_par_index` with the run's LoadReport.
+pub fn explode_par_index_with_report(
+  bytes: &[u8],
+  opts: &LoadOptions
+) -> (FastMap<Coordinate, std::ops::Range<usize>>, Vec<SegmentFault>, LoadReport) {
+  let threshold = if opts.leaf_threshold == 0 { DEFAULT_LEAF_THRESHOLD } else { opts.leaf_threshold };
+  let leaves = expand_leaves(bytes, threshold);
+  if leaves.len() <= 1 {
+    let leaf = if leaves.is_empty() {
+      LeafSeg { start: 0, end: bytes.len(), rank: 9, frame: ONES_ARR }
+    } else {
+      leaves[0].clone()
+    };
+    return match parse_leaf_index(bytes, &leaf) {
+      Ok(map) => {
+        let scrolls = map.len();
+        (map, Vec::new(), LoadReport { workers_used: 1, max_in_flight: 1, segments: 1, scrolls })
+      }
+      Err(fault) => (
+        FastMap::default(),
+        vec![fault],
+        LoadReport { workers_used: 1, max_in_flight: 1, segments: 1, scrolls: 0 }
+      )
+    };
+  }
+  let workers = effective_workers(opts.workers).min(leaves.len());
+  // Largest-first dispatch order; merge still happens in segment order.
+  let mut order: Vec<usize> = (0..leaves.len()).collect();
+  order.sort_by_key(|&i| std::cmp::Reverse(leaves[i].end - leaves[i].start));
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  let cursor = AtomicUsize::new(0);
+  let in_flight = AtomicUsize::new(0);
+  let max_in_flight = AtomicUsize::new(0);
+  let mut results: Vec<(usize, Result<FastMap<Coordinate, std::ops::Range<usize>>, SegmentFault>)> =
+    Vec::with_capacity(leaves.len());
+  std::thread::scope(|s| {
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<FastMap<Coordinate, std::ops::Range<usize>>, SegmentFault>)>();
+    for _ in 0..workers {
+      let tx = tx.clone();
+      let leaves_ref = &leaves;
+      let order_ref = &order;
+      let cursor_ref = &cursor;
+      let in_flight_ref = &in_flight;
+      let max_ref = &max_in_flight;
+      s.spawn(move || loop {
+        let k = cursor_ref.fetch_add(1, Ordering::SeqCst);
+        if k >= order_ref.len() {
+          return;
+        }
+        let idx = order_ref[k];
+        let now = in_flight_ref.fetch_add(1, Ordering::SeqCst) + 1;
+        max_ref.fetch_max(now, Ordering::SeqCst);
+        let result = parse_leaf_index(bytes, &leaves_ref[idx]);
+        in_flight_ref.fetch_sub(1, Ordering::SeqCst);
+        if tx.send((idx, result)).is_err() {
+          return;
+        }
+      });
+    }
+    drop(tx);
+    for r in rx {
+      results.push(r);
+    }
+  });
+  results.sort_by_key(|(i, _)| *i);
+  let mut faults: Vec<SegmentFault> = Vec::new();
+  let mut total: usize = 0;
+  for (_, result) in &results {
+    if let Ok(map) = result {
+      total += map.len();
+    }
+  }
+  let mut merged = FastMap::default();
+  merged.reserve(total);
+  for (_, result) in results {
+    match result {
+      Ok(map) => merged.extend(map),
+      Err(fault) => faults.push(fault)
+    }
+  }
+  faults.sort_by_key(|f| f.byte_range.start);
+  let scrolls = merged.len();
+  (
+    merged,
+    faults,
+    LoadReport {
+      workers_used: workers,
+      max_in_flight: max_in_flight.load(Ordering::SeqCst),
+      segments: leaves.len(),
+      scrolls
+    }
+  )
+}
+
+/// ----------------------------------------------------------------------------------------------------------
+/// @fn explode_bytes
+///
+/// The sequential byte-level entry point: same segment fault contract as
+/// `explode_par`, one worker. On valid UTF-8 the map is identical to
+/// `explode`'s (converted to the classic map type).
+/// ----------------------------------------------------------------------------------------------------------
+pub fn explode_bytes(bytes: &[u8]) -> (HashMap<Coordinate, String>, Vec<SegmentFault>) {
+  let opts = LoadOptions { workers: 1, ..LoadOptions::default() };
+  let (fast, faults) = explode_par(bytes, &opts);
+  let mut map = HashMap::with_capacity(fast.len());
+  for (coord, text) in fast {
+    map.insert(coord, text);
+  }
+  (map, faults)
+}
+
+#[cfg(test)]
+mod tests_par_internals {
+  use super::*;
+
+  struct Rng(u64);
+  impl Rng {
+    fn next(&mut self) -> u64 {
+      self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+      self.0 >> 11
+    }
+  }
+
+  #[test]
+  fn fuse_equals_replay_and_law_of_ones() {
+    let mut rng = Rng(0x5eed);
+    for _ in 0..20000 {
+      let mut base = ONES_ARR;
+      for _ in 0..(rng.next() % 12) {
+        let d = (rng.next() % 9) as usize;
+        base[d] += (rng.next() % 50) as usize;
+      }
+      let steps = rng.next() % 20;
+      let mut local = ONES_ARR;
+      let mut replay = base;
+      let mut seq: Vec<usize> = Vec::new();
+      for _ in 0..steps {
+        let d = (rng.next() % 9) as usize;
+        seq.push(d);
+        apply_dim_arr(&mut local, d);
+        apply_dim_arr(&mut replay, d);
+      }
+      let fused = fuse_arr(base, local);
+      assert_eq!(fused, replay, "base {:?} seq {:?}", base, seq);
+      for component in fused {
+        assert!(component >= 1, "Law of Ones violated: {:?}", fused);
+      }
+    }
+  }
+
+  #[test]
+  fn regression_reset_counterexample() {
+    // base (.., 1, 5) at [section, scroll], then a section break:
+    // true next is (.., 2, 1); naive offset addition gives (.., 2, 5).
+    let mut base = ONES_ARR;
+    base[8] = 5;
+    let mut local = ONES_ARR;
+    apply_dim_arr(&mut local, 7); // section break
+    let fused = fuse_arr(base, local);
+    assert_eq!(fused[7], 2);
+    assert_eq!(fused[8], 1);
+  }
+
+  #[test]
+  fn leaf_frames_match_sequential_odometer() {
+    // every leaf's frame equals the coordinate state the sequential walk
+    // carries at the leaf's first byte
+    let mut data: Vec<u8> = Vec::new();
+    for lib in 0..3 {
+      if lib > 0 { data.push(LIBRARY_BREAK_U8); }
+      for shelf in 0..2 {
+        if shelf > 0 { data.push(SHELF_BREAK_U8); }
+        for i in 0..30 {
+          if i > 0 { data.push(SCROLL_BREAK_U8); }
+          data.extend_from_slice(format!("lib{} shelf{} scroll{}", lib, shelf, i).as_bytes());
+        }
+        data.push(SECTION_BREAK_U8);
+        data.extend_from_slice(b"tail");
+      }
+    }
+    for threshold in [1usize, 64, 4096, DEFAULT_LEAF_THRESHOLD] {
+      let leaves = expand_leaves(&data, threshold);
+      for leaf in &leaves {
+        let mut expect = ONES_ARR;
+        for &b in &data[..leaf.start] {
+          if let Some(d) = dim_of_byte(b) {
+            apply_dim_arr(&mut expect, d);
+          }
+        }
+        assert_eq!(leaf.frame, expect, "threshold {} leaf at {}", threshold, leaf.start);
+        assert!(
+          leaf.start == 0 || leaf.start == data.len() || dim_of_byte(data[leaf.start - 1]).is_some(),
+          "leaf start {} is not a legal cut", leaf.start
+        );
+      }
+    }
+  }
 }
