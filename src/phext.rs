@@ -2591,6 +2591,16 @@ pub const DEFAULT_LEAF_THRESHOLD: usize = 256 * 1024;
 /// 2× core count tasks in flight at once.
 pub const MAX_POOL_FACTOR: usize = 2;
 
+/// Maximum phext size in bytes (Will, 2026-12-19): 1 GB. A limit, not an
+/// allocation — every buffer in this library sizes to the input it is
+/// given. The cap exists so consumers (the WASM ABI among them) stop
+/// inventing private limits; check phext_within_cap before ingesting a
+/// whole phext text.
+pub const MAX_PHEXT_BYTES: usize = 1_000_000_000;
+
+/// True when a phext of len bytes is within the size cap.
+pub fn phext_within_cap(len: usize) -> bool { len <= MAX_PHEXT_BYTES }
+
 impl Default for LoadOptions {
   fn default() -> LoadOptions {
     LoadOptions { workers: 0, leaf_threshold: DEFAULT_LEAF_THRESHOLD }
