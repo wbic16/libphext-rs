@@ -261,4 +261,12 @@ mod tests {
         assert_eq!(toc.lines().count(), 50_000);
         assert!(spent < Duration::from_secs(2), "took {spent:?}");
     }
+
+    #[test]
+    fn phext_size_cap_is_one_gb() {
+        assert_eq!(phext::MAX_PHEXT_BYTES, 1_000_000_000);
+        assert!(phext::phext_within_cap(0));
+        assert!(phext::phext_within_cap(phext::MAX_PHEXT_BYTES));
+        assert!(!phext::phext_within_cap(phext::MAX_PHEXT_BYTES + 1));
+    }
 }
